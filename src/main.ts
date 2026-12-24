@@ -1,5 +1,15 @@
 import "./style.css";
 import "./app.css";
+import {
+  applyProfile as apiApplyProfile,
+  checkPorts as apiCheckPorts,
+  getNetworkSnapshot,
+  isDesktop,
+  measureLatency,
+  scanNetwork as apiScanNetwork,
+  type DiscoveredDevice,
+  type PortCheckResult,
+} from "./api";
 
 type ProfileType = "dhcp" | "static";
 
@@ -14,20 +24,6 @@ interface NetworkProfile {
   dns: string[];
   color: "sage" | "peach" | "lilac" | "butter";
   active?: boolean;
-}
-
-interface Device {
-  ip: string;
-  mac: string;
-  name: string;
-  vendor: string;
-  note: string;
-}
-
-interface PortResult {
-  port: number;
-  label: string;
-  state: "open" | "closed";
 }
 
 const profiles: NetworkProfile[] = [
@@ -72,37 +68,35 @@ const profiles: NetworkProfile[] = [
   },
 ];
 
-const devices: Device[] = [
-  { ip: "192.168.1.1", mac: "A4:3E:51:9B:20:11", name: "Roteador", vendor: "TP-Link", note: "gateway" },
-  { ip: "192.168.1.12", mac: "3C:22:FB:77:10:4A", name: "Notebook", vendor: "Dell", note: "este aparelho" },
-  { ip: "192.168.1.18", mac: "B8:27:EB:44:92:0C", name: "Raspberry Pi", vendor: "Raspberry Pi", note: "servidor local" },
-  { ip: "192.168.1.25", mac: "F0:99:BF:10:8C:33", name: "Impressora", vendor: "HP", note: "idle" },
-  { ip: "192.168.1.37", mac: "6C:56:97:AA:2D:90", name: "Celular", vendor: "Samsung", note: "wifi" },
-];
-
-const portResults: PortResult[] = [
+const defaultPorts: PortCheckResult[] = [
   { port: 22, label: "SSH", state: "closed" },
-  { port: 80, label: "HTTP", state: "open" },
-  { port: 443, label: "HTTPS", state: "open" },
+  { port: 80, label: "HTTP", state: "closed" },
+  { port: 443, label: "HTTPS", state: "closed" },
   { port: 5432, label: "Postgres", state: "closed" },
-  { port: 3000, label: "Dev", state: "open" },
+  { port: 3000, label: "Dev", state: "closed" },
   { port: 8080, label: "Alt HTTP", state: "closed" },
 ];
-
-const latencySeed = [18, 22, 19, 24, 21, 28, 20];
 
 const state = {
   profiles: profiles.map((p) => ({ ...p })),
   selectedProfileId: "home",
-  latency: [...latencySeed],
+  latency: [18, 22, 19, 24, 21, 28, 20] as number[],
   latencyRunning: true,
-  publicIp: "187.44.210.93",
-  localIp: "192.168.1.12",
-  interfaceName: "Wi-Fi (wlan0)",
-  gateway: "192.168.1.1",
-  dns: ["1.1.1.1", "8.8.8.8"],
-  devicesVisible: true,
-  lastDiagnostic: "Portas verificadas há 2 min",
+  latencyError: "" as string,
+  publicIp: "—",
+  localIp: "—",
+  interfaceName: "detectando...",
+  gateway: "—",
+  dns: [] as string[],
+  connectionState: "conectado",
+  devices: [] as DiscoveredDevice[],
+  devicesLoaded: false,
+  scanning: false,
+  ports: defaultPorts.map((p) => ({ ...p })),
+  portsLoaded: false,
+  lastDiagnostic: "nenhum teste ainda",
+  busyApply: false,
+  desktop: isDesktop(),
 };
 
 function activeProfile(): NetworkProfile {
@@ -129,7 +123,6 @@ function icon(name: string): string {
     check: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m20 6-11 11-5-5"/></svg>`,
     arrow: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>`,
     refresh: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>`,
-    dot: `<svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><circle cx="4" cy="4" r="4"/></svg>`,
   };
   return icons[name] || "";
 }
@@ -139,11 +132,12 @@ function renderLatencyChart(values: number[]): string {
   const h = 160;
   const padX = 18;
   const padY = 20;
-  const max = Math.max(...values, 40);
-  const min = Math.min(...values, 0);
+  const safe = values.length ? values : [0];
+  const max = Math.max(...safe, 40);
+  const min = Math.min(...safe, 0);
   const range = Math.max(max - min, 1);
-  const points = values.map((v, i) => {
-    const x = padX + (i * (w - padX * 2)) / Math.max(values.length - 1, 1);
+  const points = safe.map((v, i) => {
+    const x = padX + (i * (w - padX * 2)) / Math.max(safe.length - 1, 1);
     const y = h - padY - ((v - min) / range) * (h - padY * 2);
     return { x, y, v };
   });
@@ -153,7 +147,7 @@ function renderLatencyChart(values: number[]): string {
     .map(
       (p) =>
         `<g><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.5" fill="#FBF7F1" stroke="#7FAF95" stroke-width="2"/>
-        <text x="${p.x.toFixed(1)}" y="${(p.y - 10).toFixed(1)}" text-anchor="middle" font-size="10" fill="#8A857E" font-family="DM Sans, sans-serif">${p.v}</text></g>`
+        <text x="${p.x.toFixed(1)}" y="${(p.y - 10).toFixed(1)}" text-anchor="middle" font-size="10" fill="#8A857E" font-family="DM Sans, sans-serif">${Math.round(p.v)}</text></g>`
     )
     .join("");
   const grid = [0, 1, 2, 3]
@@ -179,7 +173,7 @@ function renderLatencyChart(values: number[]): string {
 }
 
 function renderProfileCard(p: NetworkProfile): string {
-  const isActive = p.active;
+  const isActive = !!p.active;
   const isSelected = state.selectedProfileId === p.id;
   return `
     <button class="profile-card tone-${p.color} ${isActive ? "is-active" : ""} ${isSelected ? "is-selected" : ""}" data-profile-id="${p.id}" aria-pressed="${isSelected}">
@@ -191,7 +185,7 @@ function renderProfileCard(p: NetworkProfile): string {
       <p class="profile-desc">${esc(p.description)}</p>
       <div class="profile-meta">
         <span class="profile-meta-row"><span class="meta-label">IP</span><span class="meta-value mono">${esc(p.ip || "automático")}</span></span>
-        <span class="profile-meta-row"><span class="meta-label">DNS</span><span class="meta-value mono">${esc(p.dns[0])}</span></span>
+        <span class="profile-meta-row"><span class="meta-label">DNS</span><span class="meta-value mono">${esc(p.dns[0] || "—")}</span></span>
       </div>
       <div class="profile-card-foot">
         <span class="profile-select-hint">${isSelected ? "Selecionado" : "Selecionar"}</span>
@@ -201,43 +195,55 @@ function renderProfileCard(p: NetworkProfile): string {
   `;
 }
 
-function renderDeviceRow(d: Device): string {
-  const isSelf = d.note === "este aparelho";
+function renderDeviceRow(d: DiscoveredDevice): string {
+  const isSelf = d.note === "este aparelho" || d.ip === state.localIp;
+  const name = d.name || "Dispositivo";
+  const vendor = d.vendor || "—";
   return `
     <tr class="${isSelf ? "row-self" : ""}">
       <td>
         <div class="device-name">
           <span class="device-dot ${isSelf ? "dot-sage" : "dot-neutral"}"></span>
           <span>
-            <span class="device-name-main">${esc(d.name)}</span>
-            <span class="device-vendor">${esc(d.vendor)}</span>
+            <span class="device-name-main">${esc(name)}</span>
+            <span class="device-vendor">${esc(vendor)}</span>
           </span>
         </div>
       </td>
       <td class="mono">${esc(d.ip)}</td>
-      <td class="mono mac-cell">${esc(d.mac)}</td>
-      <td><span class="note-tag ${isSelf ? "note-sage" : ""}">${esc(d.note)}</span></td>
+      <td class="mono mac-cell">${esc(d.mac || "—")}</td>
+      <td><span class="note-tag ${isSelf ? "note-sage" : ""}">${esc(isSelf ? "este aparelho" : d.note || "—")}</span></td>
     </tr>
   `;
 }
 
-function renderPortCard(p: PortResult): string {
+function renderPortCard(p: PortCheckResult): string {
+  const isOpen = p.state === "open";
   return `
-    <div class="port-card ${p.state === "open" ? "port-open" : "port-closed"}">
+    <div class="port-card ${isOpen ? "port-open" : "port-closed"}">
       <div class="port-card-top">
         <span class="port-number mono">${p.port}</span>
-        <span class="port-state">${p.state === "open" ? "aberta" : "fechada"}</span>
+        <span class="port-state">${isOpen ? "aberta" : "fechada"}</span>
       </div>
       <span class="port-label">${esc(p.label)}</span>
     </div>
   `;
 }
 
+function latencyStats() {
+  const values = state.latency.length ? state.latency : [0];
+  const avg = Math.round(values.reduce((a, b) => a + b, 0) / values.length);
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  return { avg, max, min };
+}
+
 function render(): void {
   const active = activeProfile();
-  const avg = Math.round(state.latency.reduce((a, b) => a + b, 0) / state.latency.length);
-  const max = Math.max(...state.latency);
-  const min = Math.min(...state.latency);
+  const { avg, max, min } = latencyStats();
+  const localSubnet = state.localIp && state.localIp.includes(".")
+    ? state.localIp.replace(/\.\d+$/, ".0/24")
+    : "—";
 
   document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
     <div class="app-shell">
@@ -258,9 +264,9 @@ function render(): void {
         </div>
         <div class="topbar-right">
           <div class="connection-pill">
-            <span class="connection-dot"></span>
-            <span class="connection-label">Conectado</span>
-            <span class="connection-name">${esc(state.interfaceName)}</span>
+            <span class="connection-dot ${state.connectionState.includes("descon") ? "is-off" : ""}"></span>
+            <span class="connection-label">${esc(state.connectionState)}</span>
+            <span class="connection-name">${esc(state.interfaceName || "—")}</span>
           </div>
           <div class="avatar" aria-hidden="true">
             <span>ft</span>
@@ -275,9 +281,9 @@ function render(): void {
           <p class="hero-lead">Troque perfis, monitore latência e diagnostique a rede local sem abrir mil janelas. Tudo num lugar calmo.</p>
         </div>
         <div class="hero-actions">
-          <button class="btn-primary" id="btn-apply-profile">
+          <button class="btn-primary" id="btn-apply-profile" ${state.busyApply ? "disabled" : ""}>
             <span class="btn-icon">${icon("check")}</span>
-            Aplicar perfil selecionado
+            ${state.busyApply ? "Aplicando..." : "Aplicar perfil selecionado"}
           </button>
           <button class="btn-secondary" id="btn-refresh-ip">
             <span class="btn-icon">${icon("refresh")}</span>
@@ -292,24 +298,24 @@ function render(): void {
             <span class="status-icon tone-sage">${icon("wifi")}</span>
             <span class="status-label">IP local</span>
           </div>
-          <p class="status-value mono">${esc(state.localIp)}</p>
-          <p class="status-sub">${esc(state.interfaceName)}</p>
+          <p class="status-value mono">${esc(state.localIp || "—")}</p>
+          <p class="status-sub">${esc(state.interfaceName || "interface desconhecida")}</p>
         </article>
         <article class="status-card">
           <div class="status-card-head">
             <span class="status-icon tone-peach">${icon("globe")}</span>
             <span class="status-label">IP público</span>
           </div>
-          <p class="status-value mono">${esc(state.publicIp)}</p>
-          <p class="status-sub">detectado via gateway</p>
+          <p class="status-value mono">${esc(state.publicIp || "—")}</p>
+          <p class="status-sub">detectado via serviço externo</p>
         </article>
         <article class="status-card">
           <div class="status-card-head">
             <span class="status-icon tone-lilac">${icon("shield")}</span>
             <span class="status-label">Gateway / DNS</span>
           </div>
-          <p class="status-value mono">${esc(state.gateway)}</p>
-          <p class="status-sub mono">${esc(state.dns.join(" · "))}</p>
+          <p class="status-value mono">${esc(state.gateway || "—")}</p>
+          <p class="status-sub mono">${esc(state.dns.length ? state.dns.join(" · ") : "—")}</p>
         </article>
         <article class="status-card status-card-accent">
           <div class="status-card-head">
@@ -337,6 +343,7 @@ function render(): void {
           <div class="profiles-grid">
             ${state.profiles.map(renderProfileCard).join("")}
           </div>
+          <p class="panel-hint">${state.desktop ? "Aplicação real via NetworkManager (nmcli)." : "Modo demonstração: ações de rede são simuladas no navegador."}</p>
         </section>
 
         <section class="panel panel-latency">
@@ -373,7 +380,7 @@ function render(): void {
           </div>
           <div class="latency-footer">
             <span class="latency-footer-note">${icon("clock")} atualização a cada 3s</span>
-            <span class="latency-quality"><span class="quality-dot"></span>conexão estável</span>
+            <span class="latency-quality"><span class="quality-dot"></span>${state.latencyError ? esc(state.latencyError) : "conexão estável"}</span>
           </div>
         </section>
       </div>
@@ -384,11 +391,11 @@ function render(): void {
             <div>
               <p class="panel-eyebrow">Rede local</p>
               <h2 class="panel-title">Dispositivos encontrados</h2>
-              <p class="panel-sub">Varredura ARP na sub-rede ${esc(state.localIp.replace(/\.\d+$/, ".0/24"))}</p>
+              <p class="panel-sub">Vizinhos na rede (tabela ARP) — ${esc(localSubnet)}</p>
             </div>
-            <button class="btn-secondary btn-small" id="btn-scan-devices">
+            <button class="btn-secondary btn-small" id="btn-scan-devices" ${state.scanning ? "disabled" : ""}>
               <span class="btn-icon">${icon("scan")}</span>
-              Varrer rede
+              ${state.scanning ? "Varrendo..." : "Varrer rede"}
             </button>
           </div>
           <div class="table-wrap">
@@ -402,14 +409,18 @@ function render(): void {
                 </tr>
               </thead>
               <tbody>
-                ${state.devicesVisible ? devices.map(renderDeviceRow).join("") : `<tr><td colspan="4" class="empty-row">Nenhum dispositivo. Clique em "Varrer rede".</td></tr>`}
+                ${state.devicesLoaded
+                  ? (state.devices.length
+                      ? state.devices.map(renderDeviceRow).join("")
+                      : `<tr><td colspan="4" class="empty-row">Nenhum dispositivo encontrado na tabela ARP.</td></tr>`)
+                  : `<tr><td colspan="4" class="empty-row">Clique em "Varrer rede" para listar dispositivos.</td></tr>`}
               </tbody>
             </table>
           </div>
           <div class="panel-footer-note">
-            <span>${devices.length} dispositivos</span>
+            <span>${state.devices.length} dispositivos</span>
             <span class="muted-sep">·</span>
-            <span class="muted">última varredura: agora</span>
+            <span class="muted">${state.devicesLoaded ? "última varredura: agora" : "aguardando varredura"}</span>
           </div>
         </section>
 
@@ -426,7 +437,7 @@ function render(): void {
             </button>
           </div>
           <div class="ports-grid">
-            ${portResults.map(renderPortCard).join("")}
+            ${state.ports.map(renderPortCard).join("")}
           </div>
           <div class="port-target">
             <span class="port-target-label">Alvo</span>
@@ -440,7 +451,7 @@ function render(): void {
         <div class="footer-left">
           <span class="footer-brand">rede.tray</span>
           <span class="footer-sep">·</span>
-          <span class="footer-note">v0.1.0 — protótipo de interface</span>
+          <span class="footer-note">v0.1.0 — ${state.desktop ? "desktop" : "protótipo web"}</span>
         </div>
         <div class="footer-right">
           <span class="footer-hint">Feito para a bandeja do sistema com Tauri</span>
@@ -463,32 +474,39 @@ function bindEvents(): void {
     });
   });
 
-  document.getElementById("btn-apply-profile")?.addEventListener("click", () => {
-    state.profiles = state.profiles.map((p) => ({
-      ...p,
-      active: p.id === state.selectedProfileId,
-    }));
-    const active = activeProfile();
-    if (active.type === "static" && active.ip) {
-      state.localIp = active.ip;
-      state.gateway = active.gateway || state.gateway;
-      state.dns = [...active.dns];
-    } else {
-      // simulate DHCP assignment
-      state.localIp = "192.168.1." + (20 + Math.floor(Math.random() * 80));
-      state.gateway = "192.168.1.1";
-      state.dns = [...active.dns];
-    }
-    showToast(`Perfil "${active.name}" aplicado.`);
+  document.getElementById("btn-apply-profile")?.addEventListener("click", async () => {
+    const selected = state.profiles.find((p) => p.id === state.selectedProfileId);
+    if (!selected) return;
+    state.busyApply = true;
     render();
+    try {
+      const result = await apiApplyProfile({
+        name: selected.name,
+        profileType: selected.type,
+        interfaceName: state.interfaceName && state.interfaceName !== "detectando..." ? state.interfaceName : undefined,
+        ip: selected.ip,
+        mask: selected.mask,
+        gateway: selected.gateway,
+        dns: selected.dns,
+      });
+      if (result.ok) {
+        state.profiles = state.profiles.map((p) => ({ ...p, active: p.id === selected.id }));
+        // refresh snapshot to reflect real system state
+        await refreshSnapshot(false);
+        showToast(result.message);
+      } else {
+        showToast(result.message || "Não foi possível aplicar o perfil.");
+      }
+    } catch (err) {
+      showToast("Erro ao aplicar perfil: " + String(err));
+    } finally {
+      state.busyApply = false;
+      render();
+    }
   });
 
-  document.getElementById("btn-refresh-ip")?.addEventListener("click", () => {
-    const lastOctet = 80 + Math.floor(Math.random() * 40);
-    state.publicIp = `187.44.210.${lastOctet}`;
-    pulseValue();
-    showToast("IPs atualizados.");
-    render();
+  document.getElementById("btn-refresh-ip")?.addEventListener("click", async () => {
+    await refreshSnapshot(true);
   });
 
   document.getElementById("btn-toggle-latency")?.addEventListener("click", () => {
@@ -496,33 +514,42 @@ function bindEvents(): void {
     render();
   });
 
-  document.getElementById("btn-scan-devices")?.addEventListener("click", (e) => {
-    const btn = e.currentTarget as HTMLButtonElement;
-    btn.classList.add("is-busy");
-    btn.innerHTML = `<span class="btn-icon">${icon("refresh")}</span> Varrendo...`;
-    setTimeout(() => {
-      state.devicesVisible = true;
-      showToast("Varredura concluída. 5 dispositivos encontrados.");
+  document.getElementById("btn-scan-devices")?.addEventListener("click", async () => {
+    state.scanning = true;
+    render();
+    try {
+      const devices = await apiScanNetwork();
+      state.devices = devices;
+      state.devicesLoaded = true;
+      // mark self
+      for (const d of state.devices) {
+        if (d.ip === state.localIp) d.note = "este aparelho";
+      }
+      showToast(`Varredura concluída. ${state.devices.length} dispositivo(s).`);
+    } catch (err) {
+      showToast("Falha ao varrer rede: " + String(err));
+    } finally {
+      state.scanning = false;
       render();
-    }, 900);
+    }
   });
 
-  document.getElementById("btn-test-ports")?.addEventListener("click", () => {
-    state.lastDiagnostic = "Portas verificadas agora";
-    // flip a random port for a bit of life
-    const idx = Math.floor(Math.random() * portResults.length);
-    portResults[idx].state = portResults[idx].state === "open" ? "closed" : "open";
-    showToast("Diagnóstico de portas concluído.");
-    render();
+  document.getElementById("btn-test-ports")?.addEventListener("click", async () => {
+    try {
+      const results = await apiCheckPorts("127.0.0.1");
+      state.ports = results;
+      state.portsLoaded = true;
+      state.lastDiagnostic = "verificado agora";
+      showToast("Diagnóstico de portas concluído.");
+      render();
+    } catch (err) {
+      showToast("Falha ao testar portas: " + String(err));
+    }
   });
 
   document.getElementById("btn-new-profile")?.addEventListener("click", () => {
     showToast("Criação de perfil: em breve (protótipo).");
   });
-}
-
-function pulseValue(): void {
-  // handled by re-render; placeholder for future animation hook
 }
 
 let toastTimer: number | undefined;
@@ -538,24 +565,52 @@ function showToast(message: string): void {
   el.textContent = message;
   el.classList.add("is-visible");
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => el?.classList.remove("is-visible"), 2400);
+  toastTimer = window.setTimeout(() => el?.classList.remove("is-visible"), 2600);
 }
 
-function tickLatency(): void {
+async function refreshSnapshot(notify: boolean): Promise<void> {
+  try {
+    const snap = await getNetworkSnapshot();
+    state.interfaceName = snap.interfaceName || state.interfaceName;
+    state.localIp = snap.localIp || state.localIp;
+    state.gateway = snap.gateway || state.gateway;
+    state.dns = snap.dns && snap.dns.length ? snap.dns : state.dns;
+    state.publicIp = snap.publicIp || state.publicIp;
+    state.connectionState = snap.connectionState || state.connectionState;
+    if (notify) showToast("IPs atualizados.");
+  } catch (err) {
+    if (notify) showToast("Não foi possível atualizar: " + String(err));
+  } finally {
+    render();
+  }
+}
+
+async function tickLatency(): Promise<void> {
   if (!state.latencyRunning) return;
-  const last = state.latency[state.latency.length - 1];
-  // small random walk
-  let next = last + Math.round((Math.random() - 0.5) * 10);
-  next = Math.max(8, Math.min(60, next));
-  state.latency = [...state.latency.slice(1), next];
-  // update only the latency panel to avoid losing focus/state
+  try {
+    const ms = await measureLatency("1.1.1.1");
+    const value = Math.max(1, Math.round(ms));
+    state.latency = [...state.latency.slice(-6), value];
+    state.latencyError = "";
+  } catch {
+    // fallback: small random walk so the UI still feels alive in demo/offline
+    const last = state.latency[state.latency.length - 1] || 20;
+    let next = last + Math.round((Math.random() - 0.5) * 10);
+    next = Math.max(8, Math.min(80, next));
+    state.latency = [...state.latency.slice(-6), next];
+    state.latencyError = "sem resposta (simulado)";
+  }
+  updateLatencyPanel();
+}
+
+function updateLatencyPanel(): void {
   const chartWrap = document.querySelector(".latency-chart-wrap");
   const summary = document.querySelector(".latency-summary");
-  if (chartWrap && summary) {
-    const avg = Math.round(state.latency.reduce((a, b) => a + b, 0) / state.latency.length);
-    const max = Math.max(...state.latency);
-    const min = Math.min(...state.latency);
-    chartWrap.innerHTML = renderLatencyChart(state.latency);
+  const footerQuality = document.querySelector(".latency-quality");
+  const live = document.querySelector(".latency-live");
+  if (chartWrap) chartWrap.innerHTML = renderLatencyChart(state.latency);
+  const { avg, max, min } = latencyStats();
+  if (summary) {
     summary.innerHTML = `
       <div class="latency-stat">
         <span class="latency-stat-label">Média</span>
@@ -574,10 +629,31 @@ function tickLatency(): void {
         <span>${state.latencyRunning ? "ao vivo" : "pausado"}</span>
       </div>
     `;
-  } else {
-    render();
+  }
+  if (footerQuality) {
+    footerQuality.innerHTML = `<span class="quality-dot"></span>${state.latencyError ? esc(state.latencyError) : "conexão estável"}`;
+  }
+  if (live) {
+    live.innerHTML = `<span class="live-dot ${state.latencyRunning ? "is-live" : ""}"></span><span>${state.latencyRunning ? "ao vivo" : "pausado"}</span>`;
   }
 }
 
-render();
-window.setInterval(tickLatency, 3000);
+async function init(): Promise<void> {
+  render();
+  await refreshSnapshot(false);
+  // initial data
+  try {
+    const ports = await apiCheckPorts("127.0.0.1");
+    state.ports = ports;
+    state.portsLoaded = true;
+    state.lastDiagnostic = "verificado na inicialização";
+  } catch {
+    // keep defaults
+  }
+  render();
+  window.setInterval(() => {
+    void tickLatency();
+  }, 3000);
+}
+
+void init();
