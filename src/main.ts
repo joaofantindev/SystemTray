@@ -380,7 +380,7 @@ function render(): void {
           </div>
           <div class="latency-footer">
             <span class="latency-footer-note">${icon("clock")} atualização a cada 3s</span>
-            <span class="latency-quality"><span class="quality-dot"></span>${state.latencyError ? esc(state.latencyError) : "conexão estável"}</span>
+            <span class="latency-quality ${state.latencyError ? "is-error" : ""}"><span class="quality-dot"></span>${state.latencyError ? esc(state.latencyError) : "conexão estável"}</span>
           </div>
         </section>
       </div>
