@@ -491,8 +491,22 @@ function bindEvents(): void {
       });
       if (result.ok) {
         state.profiles = state.profiles.map((p) => ({ ...p, active: p.id === selected.id }));
-        // refresh snapshot to reflect real system state
-        await refreshSnapshot(false);
+        if (state.desktop) {
+          // Refresh snapshot to reflect real system state
+          await refreshSnapshot(false);
+        } else {
+          // Demo mode: simulate the applied profile locally
+          if (selected.type === "static" && selected.ip) {
+            state.localIp = selected.ip;
+            state.gateway = selected.gateway || state.gateway;
+            state.dns = [...selected.dns];
+          } else {
+            state.localIp = "192.168.1." + (20 + Math.floor(Math.random() * 80));
+            state.gateway = "192.168.1.1";
+            state.dns = [...selected.dns];
+          }
+          state.publicIp = "187.44.210." + (80 + Math.floor(Math.random() * 40));
+        }
         showToast(result.message);
       } else {
         showToast(result.message || "Não foi possível aplicar o perfil.");
